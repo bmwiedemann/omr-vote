@@ -2,8 +2,8 @@
 """Normalise OMR MusicXML output into a per-voice list of measures.
 
 Usage:
-  norm.py voice FILE [FILE...] -o OUT.json [--part N] [--voice S|A|T|B|<instrument>]
-          [--clefs auto]
+  norm.py FILE [FILE...] -o OUT.json --voice S|A|T|B|<name> [--part N]
+          [--clef C1 [--key N]] [--center MIDI] [--layer N] [--shared] [--modes]
 
 Each FILE is parsed with music21; with --part N only part N is used,
 otherwise all parts are concatenated (homr/oemer per-voice stacks).
@@ -14,7 +14,9 @@ Output JSON: {"measures": [[[onset, midi|null, dur, tie, name, fermata], ...], .
 onset/dur in quarter lengths as strings of fractions ("3/8").
 Pitches are sounding MIDI numbers.  An octave correction is applied if
 the median pitch is far from the voice's normal range (treble-8 tenor
-clef read as treble clef, etc.).
+clef read as treble clef, etc.): voices S, A, T, B (and E) have a built-in
+centre (CENTER), --center MIDI gives one for any voice name, --center 0 turns
+the correction off.  Other voice names (instruments) are left as read.
 """
 import argparse
 import json
@@ -164,6 +166,9 @@ def main():
     ap.add_argument("-o", required=True)
     ap.add_argument("--part", type=int)
     ap.add_argument("--voice", required=True)
+    ap.add_argument("--center", type=int,
+                    help="median pitch (MIDI) the voice is moved towards by whole "
+                         "octaves; 0 = no octave correction (default: by --voice)")
     ap.add_argument("--clef", help="force this clef for all systems, e.g. C1")
     ap.add_argument("--key", type=int, help="true key signature (fifths) for --clef")
     ap.add_argument("--layer", type=int, default=1,
@@ -191,9 +196,10 @@ def main():
             meas += [r[1] for r in res]
     pitches = [e[1] for mm in meas for e in mm if e[1] is not None]
     shift = 0
-    if pitches and a.voice in CENTER:     # instruments: the clef decides
+    center = CENTER.get(a.voice) if a.center is None else a.center
+    if pitches and center:                # instruments: the clef decides
         med = statistics.median(pitches)
-        shift = 12 * round((CENTER[a.voice] - med) / 12)
+        shift = 12 * round((center - med) / 12)
     for mm in meas:
         for e in mm:
             if e[1] is not None:

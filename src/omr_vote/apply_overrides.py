@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Copy the voted voices (merge.py output) and apply documented overrides.
 
-Usage: apply_overrides.py MERGED_DIR OVERRIDES.txt OUT_DIR [BAR]
+Usage: apply_overrides.py MERGED_DIR OVERRIDES.txt OUT_DIR [BAR] [--voices=ID,ID,...]
+
+The voices are MERGED_DIR/<voice>.json: every one-letter name (S, A, T, B), or the
+ones --voices names.  BAR is the bar length in quarters, needed only for `cut`.
 
 Override lines:
   V BAR ONSET OLD NEW        change one pitch (e.g. A 194 3/4 A4 A#4)
@@ -66,11 +69,16 @@ def parse_rules(ovr):
 
 
 def main():
+    told = [a for a in sys.argv[1:] if a.startswith("--voices=")]
+    sys.argv[1:] = [a for a in sys.argv[1:] if not a.startswith("--voices=")]
     mdir, ovr, out = sys.argv[1:4]
     rules = parse_rules(ovr)
     import glob
     import os
     vs = [os.path.basename(f)[0] for f in sorted(glob.glob(f"{mdir}/?.json"))]
+    if told:
+        vs = [v for v in told[-1].split("=", 1)[1].split(",") if v]
+    os.makedirs(out, exist_ok=True)
     for v in vs:
         d = json.load(open(f"{mdir}/{v}.json"))
         res = {"voice": v, "measures": d["measures"], "overrides": []}
@@ -146,7 +154,10 @@ def main():
                 continue
             if on == "cut":
                 from fractions import Fraction
-                full = Fraction(sys.argv[4]) if len(sys.argv) > 4 else None
+                if len(sys.argv) <= 4:
+                    raise SystemExit(f"override {v} {bar} cut: the bar length in quarters "
+                                     "is needed as the fourth argument (BAR)")
+                full = Fraction(sys.argv[4])
                 first = next(e for e in ev if e[1] is not None)
                 restdur = full - Fraction(first[2])
                 ev[:] = [first[:3] + [False] + first[4:],

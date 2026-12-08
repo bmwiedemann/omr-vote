@@ -1,17 +1,25 @@
 #!/usr/bin/env python3
 """Align OMR readings bar by bar and vote on the correct reading.
 
-Usage: merge.py NBARS VOICE OUT.json [--fuzzy-c=NAME,...] [--bar=3/2] READING.json ...
+Usage: merge.py NBARS VOICE OUT.json [--fuzzy-c=NAME,...] [--bar=3/2]
+                [--editions=SRC=ED,...] [--prefer=ED,ED] READING.json ...
 
 --fuzzy-c: readings (file name without .json) whose C naturals may really
 be C sharps (systematic homr error with the soprano clef of the BGA)
 
 READING file names must look like  <source>-<engine>-<voice>.json, e.g.
 nba-homr-S.json.  Sources are grouped into editions (two scans of the
-same engraving count as one edition):
+same engraving count as one edition).  The built-in table is that of the
+BWV 248 project:
 
     bga, bga2 -> BGA      nba, nba2 -> NBA      rosler -> ROS      sibley -> SIB
-    (nba2 = the Staatsbibliothek photos of the NBA volume, nba2_pages.py)
+    (nba2 = a second scan of the NBA volume)
+
+--editions=scanA=ED1,scanB=ED1,other=ED2 adds to it; a source that is in
+no table is an edition of its own (its name in capitals).
+--prefer=ED,ED: the editions that win a tie, in this order (default
+NBA,BGA); the first one is also the template's source when several
+readings have NBARS measures.
 
 Algorithm
   1. every reading is a list of measures (events: onset, midi, dur, tie)
@@ -22,7 +30,7 @@ Algorithm
      gap cost for measures that the OMR merged/split/lost)
   4. per bar every edition votes; within an edition the engines vote
      first (each edition has total weight 1); valid measure length gets
-     a bonus.  Ties are broken in favour of NBA, then BGA.
+     a bonus.  Ties are broken in favour of the --prefer editions.
   5. steps 3-4 are repeated with the consensus as template
 Output: consensus + per-bar details (candidates, support, flags).
 
@@ -30,16 +38,16 @@ Optional learned ensemble (task3 E1/E2), all off by default; the flags must
 be given after the three positional arguments:
 
   --rerank=PATH      re-rank each bar's candidates with the learned scorer
-                     (work/corpus/rerank_model.npz); the pick replaces the
+                     (module rerank, see plugin() below); the pick replaces the
                      vote winner, its probability is written to report
                      field "rerank"
-  --correct=PATH     run the learned bar corrector (work/corpus/e2_model.pt)
+  --correct=PATH     run the learned bar corrector (module e2, see plugin())
                      on flagged bars; changed bars get "corrected": true.
                      --correct-all extends this to every bar, per-event
                      confidence is gated by --correct-tau (default 0.5).
                      Needs torch (CPU) in the Python environment.
-  --checker=DIR      drop bar readings the homr checker flagged
-                     (e11_homr_check.py --mdir, DIR/<reading>.flags.json,
+  --checker=DIR      drop bar readings the checker flagged
+                     (inkmap check --mdir, DIR/<reading>.flags.json,
                      its "recommended" kinds) from the vote of that bar, as
                      long as another reading of the bar remains; the bar
                      report lists them in "checker_dropped".  The
@@ -54,6 +62,7 @@ be given after the three positional arguments:
   --risk-product     bar risk = product over the supporting editions (see
                      RISK_PRODUCT; full-score instruments)
 """
+import importlib
 import json
 import os
 import sys
@@ -62,6 +71,27 @@ from fractions import Fraction
 
 EDITION = {"bga": "BGA", "bga2": "BGA", "nba": "NBA", "nba2": "NBA",
            "rosler": "ROS", "sibley": "SIB", "prod": "PROD"}
+PREFER = ["NBA", "BGA"]   # --prefer=ED,ED: editions that win a tie, in this order
+
+
+def edition(name):
+    """The edition of a reading "<source>-<engine>-<voice>": by EDITION, else the
+    source is an edition of its own."""
+    src = name.split("-")[0]
+    return EDITION.get(src, src.upper())
+
+
+def plugin(name):
+    """The learned steps (--rerank, --correct) are not part of this package: their
+    modules (rerank, e2, editions) are looked for in the directory OMR_VOTE_PLUGINS."""
+    d = os.environ.get("OMR_VOTE_PLUGINS")
+    if d and d not in sys.path:
+        sys.path.append(d)
+    try:
+        return importlib.import_module(name)
+    except ImportError:
+        sys.exit(f"merge: this option needs the module {name!r}; set OMR_VOTE_PLUGINS "
+                 "to the directory that has it")
 BAR = Fraction(3, 2)  # bar length in quarter lengths (--bar=3/2 = 3/8)
 BARS = {BAR}  # all valid bar lengths (--bar=3,4 for movements with time changes)
 GAP = 0.65
@@ -265,7 +295,7 @@ def tally(items, eds_of, abstain=None):
 
     def rank(v):
         eds = {eds_of(n) for n in support[v]}
-        return (score[v], "NBA" in eds, "BGA" in eds)
+        return (score[v],) + tuple(e in eds for e in PREFER)
     return sorted(score, key=rank, reverse=True), score, support
 
 
@@ -278,7 +308,7 @@ def vote(cands, abstain=None):
     one vote.  The winner is the winning rhythm filled with the winning
     pitches; if they do not fit, the best exact reading wins.
     Returns (winner, info)."""
-    ed = lambda n: EDITION[n.split("-")[0]]
+    ed = edition
     by_ed = {}
     for name, k in cands:
         by_ed.setdefault(ed(name), []).append((name, k))
@@ -326,9 +356,7 @@ FUZZY = set()
 
 def rerank_score(bar_like):
     """RK-based candidate scoring; returns (fmt, probability) or (None, 0)."""
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import rerank
-    return rerank.score_bar(bar_like, RK)
+    return plugin("rerank").score_bar(bar_like, RK)
 
 
 def merge_keys_equal(a, b):
@@ -340,7 +368,7 @@ def merge_keys_equal(a, b):
 def main():
     nbars, voice, out = int(sys.argv[1]), sys.argv[2], sys.argv[3]
     files = sys.argv[4:]
-    global BAR, BARS, RK, CK, RTAU, CORRECT_ALL, CHECKER, RISK_PRODUCT
+    global BAR, BARS, RK, CK, RTAU, CORRECT_ALL, CHECKER, RISK_PRODUCT, PREFER
     while files and files[0].startswith("--"):
         opt = files.pop(0)
         if opt.startswith("--fuzzy-c="):
@@ -348,14 +376,14 @@ def main():
         elif opt.startswith("--bar="):
             BARS = {Fraction(x) for x in opt.split("=", 1)[1].split(",")}
             BAR = max(BARS)
+        elif opt.startswith("--editions="):
+            EDITION.update(x.split("=", 1) for x in opt.split("=", 1)[1].split(",") if x)
+        elif opt.startswith("--prefer="):
+            PREFER = [x for x in opt.split("=", 1)[1].split(",") if x]
         elif opt.startswith("--rerank="):
-            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-            import rerank
-            RK = rerank.load_model(opt.split("=", 1)[1])
+            RK = plugin("rerank").load_model(opt.split("=", 1)[1])
         elif opt.startswith("--correct="):
-            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-            import e2
-            CK = e2.load_corrector(opt.split("=", 1)[1])
+            CK = plugin("e2").load_corrector(opt.split("=", 1)[1])
         elif opt.startswith("--correct-tau="):
             RTAU = float(opt.split("=", 1)[1])
         elif opt == "--correct-all":
@@ -374,7 +402,7 @@ def main():
 
     def quality(n):
         r = readings[n]
-        return (len(r) == nbars, EDITION[n.split("-")[0]] == "NBA",
+        return (len(r) == nbars, bool(PREFER) and edition(n) == PREFER[0],
                 sum(length_ok(k) for k in r))
     template = list(readings[max(names, key=quality)])
     if len(template) != nbars:
@@ -407,7 +435,7 @@ def main():
             cands = resolve_fuzzy(cands, FUZZY)
             abstain = {}
             for n in dropped:
-                e_ = EDITION[n.split("-")[0]]
+                e_ = edition(n)
                 abstain[e_] = abstain.get(e_, 0) + 1
             win, info = vote(cands, abstain)
             vote_cands[b] = cands
@@ -415,7 +443,7 @@ def main():
                        for ed, lst in info["by_ed"].items()}
             rerank_p = None
             if RK is not None:
-                import editions as _ed
+                _ed = plugin("editions")
                 q = BAR / 4                       # nominal bar in quarters
                 bar_like = {
                     "voice": voice, "time": f"{q.numerator}/{q.denominator}",
@@ -489,11 +517,11 @@ def main():
                 if p is not None and ties:
                     per_ed = {}
                     for n_, t_ in ties:
-                        per_ed.setdefault(EDITION[n_.split("-")[0]], []).append(t_)
+                        per_ed.setdefault(edition(n_), []).append(t_)
                     score_t = sum(sum(x) / len(x) for x in per_ed.values())
                     tie = score_t * 2 > len(per_ed)
-                    if score_t * 2 == len(per_ed) and "NBA" in per_ed:
-                        tie = sum(per_ed["NBA"]) * 2 > len(per_ed["NBA"])
+                    if score_t * 2 == len(per_ed) and PREFER and PREFER[0] in per_ed:
+                        tie = sum(per_ed[PREFER[0]]) * 2 > len(per_ed[PREFER[0]])
                 name = max(spell, key=spell.get) if spell else None
                 # fermata if any supporting reading saw one (OMR misses
                 # many; build.py spreads them over all voices)
@@ -537,7 +565,7 @@ def main():
                 for n in sup:
                     x = CHECKER_RISK.get(n, {}).get(maps[n][b])
                     if x is not None:
-                        e_ = EDITION[n.split("-")[0]]
+                        e_ = edition(n)
                         per[e_] = min(per.get(e_, 1.0), x)
                 p_ = 1.0
                 for x in per.values():
@@ -562,7 +590,7 @@ def main():
                              for ed, k in info["editions"].items()}
         rep.append(r)
     if CK is not None:
-        import e2 as _e2
+        _e2 = plugin("e2")
         mdl, von, vp, vd, temps, platt, ck_tau = CK
         rtau = RTAU if RTAU is not None else (ck_tau or 0.0)
         n_fix = n_reject = 0

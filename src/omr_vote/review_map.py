@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """Map the vote's review report onto the bar numbers of data/.
 
-Usage: review_map.py MERGED_DIR OVERRIDES.txt
+Usage: review_map.py MERGED_DIR OVERRIDES.txt [--voices=ID,ID,...]
+
+("data/" below is where the project these tools come from keeps the corrected
+voices, i.e. the output of apply_overrides.py; continuo.json is an optional staff
+reading in piano_apply.py's format next to OVERRIDES.txt.  The voices are every
+one-letter MERGED_DIR/<voice>.json, or the ones --voices names.)
 
 merge.py writes risk / needs_review per bar of the OMR reading
 (MERGED_DIR/V.json, "report").  The overrides that build data/NN/voices
@@ -181,11 +186,15 @@ def shift_suspects(voices, cont):
 
 
 def main():
+    told = [a for a in sys.argv[1:] if a.startswith("--voices=")]
+    sys.argv[1:] = [a for a in sys.argv[1:] if not a.startswith("--voices=")]
     mdir, ovr = sys.argv[1:3]
+    told = [f"{mdir}/{v}.json" for v in told[-1].split("=", 1)[1].split(",") if v] \
+        if told else []
     rules = parse_rules(ovr) if os.path.exists(ovr) else []
     data = {}
-    for f in sorted(glob.glob(f"{mdir}/?.json")):
-        data[os.path.basename(f)[0]] = json.load(open(f))
+    for f in told or sorted(glob.glob(f"{mdir}/?.json")):
+        data[os.path.basename(f)[:-5]] = json.load(open(f))
     cont = continuo_staves(os.path.join(os.path.dirname(ovr),
                                         "continuo.json"))
     sus = shift_suspects({v: map_measures(d["measures"], rules, v)

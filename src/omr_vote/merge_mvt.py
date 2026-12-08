@@ -1,14 +1,48 @@
 #!/usr/bin/env python3
-"""Vote the four voices of one movement (NBA + BGA as Gegenprobe).
+"""Vote every voice of one movement (one directory of readings).
 
-Usage: merge_mvt.py WORK/mvt/NR [--voices=ID,ID,...]
+Usage: merge_mvt.py MDIR [--time=3/4] [--nbars=N] [--time-changes=4/4,3/2]
+                    [--parts=S,A,T,B] [--cross-check] [--voices=ID,ID,...]
+                    [--movements=FILE [--nr=N]]
+                    [--primary=nba] [--cross=bga] [--main-engine=homr]
+                    [--weak=aud,gamera] [--fuzzy-c=NAME,...]
+                    [--editions=SRC=ED,...] [--prefer=ED,ED]
 
-Readings: norm/nba-homr-V.json, norm/nba-aud-V.json, norm/bga-homr-V.json
-(and any other norm/*-V.json).  Number of bars: "nbars" in movements.json
-or the most frequent bar count of the NBA homr readings; bar length from
-"time".  Audiveris and gamera-omr readings that agree in < 80 % of the sung
-bars with the first result are dropped (quality gate, as for Nr. 1).
-Writes merged/V.json and merged/review.json (bars where readings differ).
+Readings: MDIR/norm/<source>-<engine>-<voice>.json (norm.py), e.g.
+norm/nba-homr-S.json, norm/nba-aud-S.json, norm/bga-homr-S.json.  Writes
+MDIR/merged/<voice>.json (merge.py) and MDIR/merged/review.json (bars where the
+readings differ).  MDIR/check/<reading>.flags.json (the checker's flags), when
+there, go into the vote (merge.py --checker).
+
+What the movement is:
+  --time           the metre; --time-changes: further metres inside the movement
+  --nbars          number of bars; without it the most frequent bar count of the
+                   primary source's main-engine readings (guess_nbars)
+  --parts          the voices to vote (default S,A,T,B)
+  --movements=FILE a JSON table {NR: {"time", "nbars", "time_changes": {bar: metre},
+                   "voices", "orch_nbars"}} instead of the options above; NR is
+                   --nr or the name of MDIR
+
+Which reading has which role (defaults: the BWV 248 project):
+  --primary        the source the result should follow (nba)
+  --cross          a second, independent edition used as a cross-check (bga)
+  --main-engine    the engine whose readings always vote (homr)
+  --weak           engines whose reading of a voice is dropped when it agrees with
+                   the first result in < 80 % of the bars with notes (aud,gamera)
+  --fuzzy-c        readings whose C naturals may be C sharps (merge.py); bars that
+                   differ only by that are not listed in review.json
+                   (default: the BGA soprano and tenor readings of homr)
+  --editions, --prefer   as merge.py (default prefer: the editions of --primary
+                   and --cross)
+
+--cross-check (full scores; --voices=LIST is short for --parts=LIST --cross-check):
+the bar risk is the product over the editions, and needs_review is also set where the
+primary source is outvoted, the cross edition's readings agree against the winner, the
+result has a wrong bar length, the primary reading has two voices or chords, or the
+main engine and a sign reading (MDIR/sign/<primary>-reader-<voice>.json, not in the
+vote) differ in pitches.  The report fields carry the source names:
+"<primary>_outvoted", "<cross>_conflict", "<primary>_layers", "<cross>_layers",
+"bad_length", "homr_reader".
 """
 import collections
 import glob
@@ -18,21 +52,46 @@ import subprocess
 import sys
 from fractions import Fraction
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-from . import merge  # noqa: E402
+from . import command, merge  # noqa: E402
 
 
 BARLENS = set()   # bar lengths of the movement (for merge.length_ok)
-EXTRA = []   # --voices (full score): risk as product over the editions
+EXTRA = []   # options handed on to merge.py (--risk-product, --editions, --prefer)
+PRIMARY = "nba"            # --primary: the source the result should follow
+CROSS = "bga"              # --cross: the edition used as a cross-check
+MAIN = "homr"              # --main-engine: its readings always vote
+WEAK = ("aud", "gamera")   # --weak: engines behind the 80 % quality gate
+FUZZY_C = "bga-homr-S,bga-homr-T,bga2-homr-S,bga2-homr-T"   # --fuzzy-c
+
+
+def is_primary(name):
+    return merge.edition(name) == merge.edition(PRIMARY)
+
+
+def is_cross(name):
+    return merge.edition(name) == merge.edition(CROSS)
+
+
+def guess_nbars(mdir):
+    """The most frequent bar count of the primary source's main-engine readings.  When
+    two counts are equally frequent there, the one more readings of all sources have,
+    then the smaller one (never the order of the directory listing)."""
+    every = collections.Counter(len(json.load(open(f))["measures"])
+                                for f in glob.glob(f"{mdir}/norm/*.json"))
+    first = collections.Counter(
+        len(json.load(open(f))["measures"])
+        for f in glob.glob(f"{mdir}/norm/{PRIMARY}-{MAIN}-*.json")) or every
+    if not first:
+        sys.exit(f"merge_mvt: no readings in {mdir}/norm")
+    return max(first, key=lambda n: (first[n], every[n], -n))
 
 
 def run_merge(mdir, nr, v, nbars, barspec, files):
     out = f"{mdir}/merged/{v}.json"
-    # E11 homr checker flags (mvt_pipeline.sh step `check`), when present
+    # the checker's flags (inkmap check --mdir), when present
     chk = [f"--checker={mdir}/check"] if os.path.isdir(f"{mdir}/check") else []
-    subprocess.run([sys.executable, "-I", f"{HERE}/merge.py", str(nbars), v, out,
-                    "--fuzzy-c=bga-homr-S,bga-homr-T,bga2-homr-S,"
-                    "bga2-homr-T", f"--bar={barspec}"]
+    subprocess.run(command("merge") + [str(nbars), v, out,
+                                       f"--fuzzy-c={FUZZY_C}", f"--bar={barspec}"]
                    + chk + EXTRA + files,
                    check=True, capture_output=True)
     return json.load(open(out))
@@ -70,8 +129,8 @@ def edition_check(d, files, out):
     for f in files:
         n = os.path.basename(f)[:-5]
         f2 = f[:-5] + ".2.json"
-        if n.startswith("bga") and os.path.exists(f2) and not os.path.exists(
-                os.path.join(os.path.dirname(f), "nba" + n[n.index("-"):] + ".2.json")):
+        if is_cross(n) and os.path.exists(f2) and not os.path.exists(
+                os.path.join(os.path.dirname(f), PRIMARY + n[n.index("-"):] + ".2.json")):
             layers[n] = json.load(open(f2)).get("layer_modes") or []
     # NBA readings whose bar has two voices / chords: homr's split of the
     # voices is unreliable (Nr. 54: organ note dropped or an octave off,
@@ -79,7 +138,7 @@ def edition_check(d, files, out):
     nba_modes = {}
     for f in files:
         n = os.path.basename(f)[:-5]
-        if n.startswith("nba"):
+        if is_primary(n):
             nba_modes[n] = json.load(open(f)).get("layer_modes") or []
     # sign readings (not in the vote): MDIR/sign/nba-reader-V.json, aligned
     # with the winners as merge.py aligns a reading
@@ -92,36 +151,37 @@ def edition_check(d, files, out):
         idx = merge.align(rk, wins)[0]
         signs[os.path.basename(f)[:-5]] = [rk[i] if i is not None and i < len(rk) else None for i in idx]
     n = 0
+    pre, sign = f"{PRIMARY}-{MAIN}-", f"{PRIMARY}-reader-"
     for b, r in enumerate(d["report"]):
         got = {k: reads[k][d["maps"][k][b]] for k in reads
                if d["maps"][k][b] is not None and d["maps"][k][b] < len(reads[k])}
         win = merge.key([(Fraction(e[0]), e[1], Fraction(e[2]), e[3], e[4], False)
                          for e in d["measures"][b]])
-        nba = [k for k in got if k.startswith("nba")]
-        bga = [got[k] for k in got if k.startswith("bga")]
+        nba = [k for k in got if is_primary(k)]
+        bga = [got[k] for k in got if is_cross(k)]
         why = None
         if nba and not any(merge.pitches(got[k]) == merge.pitches(win) and
                            merge.rhythm(got[k]) == merge.rhythm(win) for k in nba):
-            why = "nba_outvoted"
+            why = f"{PRIMARY}_outvoted"
         elif len(bga) >= 2 and all(merge.length_ok(k) for k in bga) and \
                 len({merge.pitches(k) for k in bga}) == 1 and \
                 merge.pitches(bga[0]) != merge.pitches(win):
-            why = "bga_conflict"
+            why = f"{CROSS}_conflict"
         elif len(bga) >= 2 and len({k == ("R",) for k in bga}) == 1 and \
                 (bga[0] == ("R",)) != (win == ("R",)):
             # rest against notes: every BGA reading has notes where the
             # result rests, or the other way round (Nr. 54 Org. T. 117: the
             # NBA reading lost the organ voice, the BGA scans differ in pitch)
-            why = "bga_conflict"
+            why = f"{CROSS}_conflict"
         elif r.get("flag") == "bad-length":
             why = "bad_length"           # no reading gives a complete bar
         elif any(d["maps"][k][b] is not None and d["maps"][k][b] < len(lm)
                  and lm[d["maps"][k][b]] in ("voices", "chords")
                  for k, lm in nba_modes.items()):
-            why = "nba_layers"
-        elif any(k.startswith("nba-homr-") and sg.get("nba-reader-" + k[9:]) is not None
-                 and merge.length_ok(sg["nba-reader-" + k[9:]])
-                 and merge.pitches(got[k]) != merge.pitches(sg["nba-reader-" + k[9:]])
+            why = f"{PRIMARY}_layers"
+        elif any(k.startswith(pre) and sg.get(sign + k[len(pre):]) is not None
+                 and merge.length_ok(sg[sign + k[len(pre):]])
+                 and merge.pitches(got[k]) != merge.pitches(sg[sign + k[len(pre):]])
                  for k in got
                  for sg in [{**got, **{n_: x[b] for n_, x in signs.items() if b < len(x)}}]):
             # homr and the map reader (reader v4, a second reading of the
@@ -133,7 +193,7 @@ def edition_check(d, files, out):
                      if d["maps"][k][b] is not None and d["maps"][k][b] < len(lm)
                      and lm[d["maps"][k][b]] in ("voices", "chords"))
         if two:
-            r["bga_layers"] = two
+            r[f"{CROSS}_layers"] = two
         if why:
             r[why] = True
             r["needs_review"] = True
@@ -149,35 +209,70 @@ def edition_check(d, files, out):
     return n
 
 
+OPTIONS = ("time", "nbars", "time-changes", "parts", "cross-check", "voices", "movements",
+           "nr", "primary", "cross", "main-engine", "weak", "fuzzy-c", "editions", "prefer")
+
+
 def main():
-    mdir = sys.argv[1].rstrip("/")
-    nr = os.path.basename(mdir)
-    cfg = json.load(open(os.path.join(HERE, "..", "movements.json")))[nr]
+    global PRIMARY, CROSS, MAIN, WEAK, FUZZY_C
+    opts, pos = {}, []
+    for a in sys.argv[1:]:
+        if a.startswith("--"):
+            k, _, val = a[2:].partition("=")
+            if k not in OPTIONS:
+                sys.exit(f"merge_mvt: no option --{k}\n\n" + __doc__.split("\n\n")[1])
+            opts[k] = val
+        else:
+            pos.append(a)
+    if len(pos) != 1:
+        sys.exit(__doc__.split("\n\n")[1])
+    mdir = pos[0].rstrip("/")
+    nr = opts.get("nr") or os.path.basename(mdir)
+    cfg = json.load(open(opts["movements"]))[nr] if "movements" in opts else {}
+    PRIMARY = opts.get("primary", PRIMARY)
+    CROSS = opts.get("cross", CROSS)
+    MAIN = opts.get("main-engine", MAIN)
+    if "weak" in opts:
+        WEAK = tuple(x for x in opts["weak"].split(",") if x)
+    FUZZY_C = opts.get("fuzzy-c", FUZZY_C)
+    if "editions" in opts:
+        merge.EDITION.update(x.split("=", 1) for x in opts["editions"].split(",") if x)
+        EXTRA.append("--editions=" + opts["editions"])
+    merge.PREFER = [x for x in opts["prefer"].split(",") if x] if "prefer" in opts \
+        else [merge.edition(PRIMARY), merge.edition(CROSS)]
+    EXTRA.append("--prefer=" + ",".join(merge.PREFER))
+    time = opts.get("time") or cfg.get("time")
+    if not time:
+        sys.exit("merge_mvt: the metre is needed: --time=3/4, or --movements=FILE")
     from music21 import meter
-    bar = Fraction(meter.TimeSignature(cfg["time"]).barDuration.quarterLength)
+    bar = Fraction(meter.TimeSignature(time).barDuration.quarterLength)
     # time changes inside the movement (recitatives in Nr. 7, 38, 40)
+    changes = [t for t in opts["time-changes"].split(",") if t] if "time-changes" in opts \
+        else sorted(set(cfg.get("time_changes", {}).values()))
     bars = [bar] + [Fraction(meter.TimeSignature(t).barDuration.quarterLength)
-                    for t in sorted(set(cfg.get("time_changes", {}).values()))]
+                    for t in changes]
     barspec = ",".join(str(b) for b in dict.fromkeys(bars))
     BARLENS.update(bars)
     os.makedirs(f"{mdir}/merged", exist_ok=True)
     review = {}
-    # --voices=Tr1,Tr2,...: instruments of the full score (orch_pipeline.sh)
-    vl = [a[len("--voices="):].split(",") for a in sys.argv[2:] if a.startswith("--voices=")]
+    # --voices=Tr1,Tr2,...: instruments of a full score, with the cross-check
+    vl = "voices" in opts or "cross-check" in opts
+    ids = opts.get("voices") or opts.get("parts")
     if vl:
         EXTRA.append("--risk-product")
-    for v in (vl[0] if vl else "".join(cfg.get("voices", "SATB"))):
+    fz = [x.split("-") for x in FUZZY_C.split(",") if x]
+    fz_src, fz_voice = {x[0] for x in fz}, {x[-1] for x in fz}
+    for v in (ids.split(",") if ids else "".join(cfg.get("voices", "SATB"))):
         files = sorted(glob.glob(f"{mdir}/norm/*-{v}.json"))
-        # full score: "orch_nbars" where the NBA readings miss bars (Nr. 58:
+        # full score: "orch_nbars" where the primary readings miss bars (Nr. 58:
         # the continuo's tied whole notes, homr reads 14 of 16 bars)
-        nb = (cfg.get("orch_nbars") if vl else None) or cfg.get("nbars")
+        nb = int(opts["nbars"]) if opts.get("nbars") else \
+            (cfg.get("orch_nbars") if vl else None) or cfg.get("nbars")
         if not nb:
-            lens = [len(json.load(open(f))["measures"])
-                    for f in glob.glob(f"{mdir}/norm/nba-homr-*.json")]
-            nb = collections.Counter(lens).most_common(1)[0][0]
+            nb = guess_nbars(mdir)
         d = run_merge(mdir, nr, v, nb, barspec, files)
         # quality gate for the weaker engines (homr readings always vote)
-        keep = [f for f in files if not any(e in f for e in ("-aud-", "-gamera-"))
+        keep = [f for f in files if not any(f"-{e}-" in f for e in WEAK)
                 or agreement(d, f) >= 0.8]
         dropped = sorted(set(files) - set(keep))
         if dropped:
@@ -193,9 +288,10 @@ def main():
             got = {n: reads[n][d["maps"][n][b]] for n in reads
                    if d["maps"][n][b] is not None}
             ps = {merge.pitches(k) for k in got.values()}
-            if any(n.startswith("bga") for n in got):
-                # BGA homr cannot tell c from c# (soprano/tenor clef)
-                ps = {tuple(p - 1 if (v in "ST" and p % 12 == 1) else p for p in x)
+            if v in fz_voice and any(n.split("-")[0] in fz_src for n in got):
+                # the --fuzzy-c readings cannot tell c from c# (BGA soprano/tenor
+                # clef read by homr)
+                ps = {tuple(p - 1 if p % 12 == 1 else p for p in x)
                       for x in ps}
             rs = {merge.rhythm(k) for k in got.values() if merge.length_ok(k)}
             if len(ps) > 1 or len(rs) > 1:

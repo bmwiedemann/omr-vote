@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare a further edition (e.g. Carus photos) with the voted result and
+"""Compare a further edition (e.g. photos of a modern print) with the voted result and
 with every public-domain edition, bar by bar.
 
 Usage: compare.py VOICE MERGED.json OUT.json READING.json [READING.json ...]

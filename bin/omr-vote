@@ -1,0 +1,10 @@
+#!/usr/bin/env python3
+"""omr-vote from a checkout: bin/omr-vote COMMAND [ARGS] (see `bin/omr-vote --help`)."""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                "src"))
+from omr_vote.cli import main  # noqa: E402
+
+sys.exit(main())
